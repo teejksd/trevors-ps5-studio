@@ -1,0 +1,6 @@
+dist/
+*.pdb
+*.lib
+test-error.txt
+
+qa/

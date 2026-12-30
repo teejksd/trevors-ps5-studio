@@ -1,0 +1,33 @@
+# Trevor's Ultimate App for Screen Sharing His PS5
+
+[**Download TrevorSetup.exe for Windows x64**](https://github.com/teejksd/trevors-ps5-studio/releases/latest/download/TrevorSetup.exe)
+
+Close other capture apps first. Run the installer once, then use **Trevor's PS5 Studio** from the desktop or Start menu. Share the app window in your chat client. The app does not broadcast on its own.
+
+## Automatic updates
+
+The installed shortcut checks GitHub at startup and every four hours while open. New releases download in the background. The launcher verifies an RSA signature and the installer SHA-256 digest, then installs the update after the preview exits. Open the shortcut again to use the new version. No GitHub account required. Check `%LOCALAPPDATA%\TrevorPS5Studio\update.log` for status. Remove the app via Windows Installed apps.
+
+The EXE has no Windows Authenticode certificate. Windows may show an unknown publisher warning. Only use the official release linked here. The update signature is separate from Windows publisher verification.
+
+## Hardware
+
+Built for Elgato Game Capture Neo at 1080p60 YUY2 with a Direct3D 11 GPU and .NET Framework 4.8 on Windows 10/11. Uses the default Windows audio output. Recording and PNG snapshots require FFmpeg on PATH. MP4 recording also requires AMD AMF H.264 support. Tested on a Radeon RX 5500 XT. Captures go to Videos / Trevor PS5.
+
+| Key | Action |
+| --- | --- |
+| C / F11 / Esc | Clean view / fullscreen / restore |
+| M | Mute game monitoring |
+| G | Interpolate repeated 30 fps frames on a 60 Hz feed. May add delay or visual artifacts |
+| K | Kira mode with animated rainbow edges and music |
+| V | Adjust saturation and contrast |
+| R / S | Record / screenshot |
+| F5 / F1 | Reconnect / help |
+
+Preview effects do not alter saved clips. For the lowest delay leave Frame Gen off.
+
+## Build and release
+
+With Zig 0.13.0 and Windows PowerShell or PowerShell 7, run `./Build.ps1 -Version 1.0.0`. The installer appears under dist. Only the publisher's Windows profile contains the release key. The public key in this repo verifies updates. Forks should replace the key, app identity and repository URLs before distribution.
+
+For the original publisher, commit on main and run `./Build.ps1 -Version 1.0.1 -Publish` with GitHub CLI authenticated, increasing the version each time. Use -Zig and -Gh for custom tool locations. Keep the signing key backed up securely. Losing it requires a new manually installed trust anchor.
