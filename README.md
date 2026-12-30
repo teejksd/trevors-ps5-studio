@@ -12,17 +12,20 @@ The EXE has no Windows Authenticode certificate. Windows may show an unknown pub
 
 ## Hardware
 
-Built for Elgato Game Capture Neo at 1080p60 YUY2 with a Direct3D 11 GPU and .NET Framework 4.8 on Windows 10/11. Uses the default Windows audio output. Recording and PNG snapshots require FFmpeg on PATH. MP4 recording also requires AMD AMF H.264 support. Tested on a Radeon RX 5500 XT. Captures go to Videos / Trevor PS5.
+Supports Elgato Game Capture Neo, HD60 X, HD60 S and HD60 S+. Press **D** or click the card name to choose a detected device. Auto-detect is the default at launch. For an original HD60 S, install the [Elgato Windows driver](https://help.elgato.com/hc/en-us/articles/360027961152-Elgato-Hardware-Drivers) if needed, then press F5. HD60 X and S+ use Windows UVC drivers. Hardware verification so far covers the Neo. HD60 series detection and frame conversion have been tested with simulated inputs.
+
+The app requests 1080p video in YUY2, NV12 or UYVY, preferring 60 Hz and falling back to supported rates down to 30 Hz. Requires a Direct3D 11 GPU and .NET Framework 4.8 on Windows 10/11. Uses the default Windows audio output. Recording and PNG snapshots require FFmpeg on PATH. MP4 recording also requires AMD AMF H.264 support. Tested on a Radeon RX 5500 XT. Captures go to Videos / Trevor PS5.
 
 | Key | Action |
 | --- | --- |
 | C / F11 / Esc | Clean view / fullscreen / restore |
+| D / F5 | Choose card / reconnect |
 | M | Mute game monitoring |
 | G | Interpolate repeated 30 fps frames on a 60 Hz feed. May add delay or visual artifacts |
 | K | Kira mode with animated rainbow edges and music |
 | V | Adjust saturation and contrast |
 | R / S | Record / screenshot |
-| F5 / F1 | Reconnect / help |
+| F1 | Help |
 
 Preview effects do not alter saved clips. For the lowest delay leave Frame Gen off.
 

@@ -131,7 +131,7 @@ static class Studio {
      if(op=="/run"){Run();return 0;}
      if(op=="/remove"){Remove();return 0;}
      if(op=="/upgrade"){Install();return 0;}
-     if(MessageBox.Show("Install "+Name+" "+Build.Version+" for this Windows user?\n\nIncludes desktop and Start menu shortcuts. Verified updates download automatically from GitHub and install after you exit.\n\nRequires an Elgato Game Capture Neo for live video.",Name,MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
+     if(MessageBox.Show("Install "+Name+" "+Build.Version+" for this Windows user?\n\nIncludes desktop and Start menu shortcuts. Verified updates download automatically from GitHub and install after you exit.\n\nSupports Elgato Game Capture Neo, HD60 X, HD60 S and HD60 S+ at 1080p.",Name,MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
      Install();
     }finally{gate.ReleaseMutex();}
    }

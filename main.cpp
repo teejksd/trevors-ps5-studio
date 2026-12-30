@@ -25,6 +25,7 @@ const wchar_t title[]=L"Trevor's Ultimate App for Screen Sharing His PS5";
 HWND win,view;
 constexpr int W=1920,H=1080,N=W*H*2;
 template<class T>void drop(T*& p){if(p)p->Release();p=nullptr;}
+#include "Cards.h"
 wstring dir,notice;
 ULONGLONG until;
 void toast(wstring s){notice=s;until=GetTickCount64()+3700;InvalidateRect(win,NULL,FALSE);}
@@ -91,9 +92,9 @@ void record(){
  rec=0;PostMessage(win,WM_APP+2,ok,sound);
  });
 }
-void monitor(){
+void monitor(Model model){
  WAVEINCAPSW caps;UINT id=0;
- for(;id<waveInGetNumDevs();id++)if(!waveInGetDevCapsW(id,&caps,sizeof caps)&&wcsstr(caps.szPname,L"Elgato"))break;
+ for(;id<waveInGetNumDevs();id++)if(!waveInGetDevCapsW(id,&caps,sizeof caps)&&identify(caps.szPname)==model)break;
  if(id==waveInGetNumDevs()){audioState=-1;return;}
  HANDLE ev=CreateEvent(NULL,FALSE,FALSE,NULL);
  HWAVEIN in=NULL;HWAVEOUT out=NULL;
@@ -286,50 +287,41 @@ struct Sink:Callback{
  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID ri,void** p){if(ri==IID_IUnknown||ri==cbID){*p=this;return S_OK;}*p=NULL;return E_NOINTERFACE;}
  ULONG STDMETHODCALLTYPE AddRef(){return 2;}ULONG STDMETHODCALLTYPE Release(){return 1;}
  HRESULT STDMETHODCALLTYPE SampleCB(double,IMediaSample* s){
- BYTE* b;if(s->GetActualDataLength()<N||FAILED(s->GetPointer(&b)))return S_OK;
- {lock_guard<mutex> l(fm);memcpy(nextFrame.data(),b,N);if(!ready)PostMessage(win,WM_APP+1,0,0);ready=true;}
- received++;enqueue(b,N,true);return S_OK;
+ BYTE* b;if(FAILED(s->GetPointer(&b)))return S_OK;
+ {lock_guard<mutex> l(fm);if(!unpack(video,b,s->GetActualDataLength(),nextFrame.data()))return S_OK;
+ enqueue(nextFrame.data(),N,true);if(!ready)PostMessage(win,WM_APP+1,0,0);ready=true;}
+ received++;return S_OK;
  }
  HRESULT STDMETHODCALLTYPE BufferCB(double,BYTE*,long){return E_NOTIMPL;}
 } sink;
+#include "PinAudio.h"
+bool embedded=false;
 IGraphBuilder* graph;IMediaControl* ctrl;
 void stop(){
- if(ctrl)ctrl->Stop();drop(ctrl);drop(graph);
+ if(ctrl)ctrl->Stop();drop(ctrl);drop(graph);pinAudio.close();embedded=false;
 }
-bool capture(){
- ICreateDevEnum* list;IEnumMoniker* it=NULL;IMoniker* mon;IBaseFilter* cam=NULL;
- CHECK(CoCreateInstance(CLSID_SystemDeviceEnum,NULL,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&list)));
- list->CreateClassEnumerator(CLSID_VideoInputDeviceCategory,&it,0);drop(list);if(!it)return false;
- while(it->Next(1,&mon,NULL)==S_OK){
- IPropertyBag* bag=NULL;VARIANT v;VariantInit(&v);
- if(SUCCEEDED(mon->BindToStorage(NULL,NULL,IID_PPV_ARGS(&bag)))){
- if(SUCCEEDED(bag->Read(L"FriendlyName",&v,NULL))&&v.vt==VT_BSTR&&wcsstr(v.bstrVal,L"Game Capture Neo"))mon->BindToObject(NULL,NULL,IID_PPV_ARGS(&cam));
- VariantClear(&v);drop(bag);}
- drop(mon);if(cam)break;
- }
- drop(it);if(!cam)return false;
+bool capture(const Device& d){
+ IBaseFilter* cam=nullptr;devices(d.id,&cam);if(!cam)return false;
  CHECK(CoCreateInstance(CLSID_FilterGraph,NULL,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&graph)));
- CHECK(graph->AddFilter(cam,L"Neo"));cam->Release();
+ HRESULT added=graph->AddFilter(cam,d.name.c_str());cam->Release();CHECK(added);
  ICaptureGraphBuilder2* build;
  CHECK(CoCreateInstance(CLSID_CaptureGraphBuilder2,NULL,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&build)));build->SetFiltergraph(graph);
  IAMStreamConfig* cfg=NULL;build->FindInterface(&PIN_CATEGORY_CAPTURE,&MEDIATYPE_Video,cam,IID_IAMStreamConfig,(void**)&cfg);
  if(!cfg){drop(build);return false;}
- int count=0,size=0;cfg->GetNumberOfCapabilities(&count,&size);vector<BYTE> bytes(size);bool ok=false;
- for(int i=0;i<count&&!ok;i++){
- AM_MEDIA_TYPE* mt=NULL;
- if(cfg->GetStreamCaps(i,&mt,bytes.data())!=S_OK)continue;
- if(mt->subtype==MEDIASUBTYPE_YUY2&&mt->formattype==FORMAT_VideoInfo){
- auto h=(VIDEOINFOHEADER*)mt->pbFormat;if(h->bmiHeader.biWidth==W&&h->bmiHeader.biHeight==H){h->AvgTimePerFrame=166667;ok=SUCCEEDED(cfg->SetFormat(mt));}}
- CoTaskMemFree(mt->pbFormat);drop(mt->pUnk);CoTaskMemFree(mt);
- }
+ bool ok=configure(cfg);
  drop(cfg);if(!ok){drop(build);return false;}
  IBaseFilter *g,*end;Grabber* grab;
  CHECK(CoCreateInstance(grabID,NULL,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&g)));
  CHECK(graph->AddFilter(g,L"Latest"));g->Release();
- CHECK(g->QueryInterface(igID,(void**)&grab));AM_MEDIA_TYPE mt={};mt.majortype=MEDIATYPE_Video;mt.subtype=MEDIASUBTYPE_YUY2;mt.formattype=FORMAT_VideoInfo;
+ CHECK(g->QueryInterface(igID,(void**)&grab));AM_MEDIA_TYPE mt={};mt.majortype=MEDIATYPE_Video;mt.subtype=GUID_NULL;mt.formattype=GUID_NULL;
  grab->SetMediaType(&mt);grab->SetBufferSamples(FALSE);grab->SetCallback(&sink,0);drop(grab);
  CHECK(CoCreateInstance(nullID,NULL,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&end)));CHECK(graph->AddFilter(end,L"Output"));end->Release();
  HRESULT hr=build->RenderStream(&PIN_CATEGORY_CAPTURE,&MEDIATYPE_Video,cam,g,end);drop(build);CHECK(hr);
+ CHECK(g->QueryInterface(igID,(void**)&grab));
+ AM_MEDIA_TYPE connected={};hr=grab->GetConnectedMediaType(&connected);drop(grab);CHECK(hr);
+ video=describe(connected);CoTaskMemFree(connected.pbFormat);drop(connected.pUnk);
+ if(!video.format)return false;
+ if(d.model==HD60S)embedded=pinAudio.connect(graph,cam);
  IMediaFilter* mf;CHECK(graph->QueryInterface(IID_PPV_ARGS(&mf)));mf->SetSyncSource(NULL);drop(mf);
  CHECK(graph->QueryInterface(IID_PPV_ARGS(&ctrl)));CHECK(ctrl->Run());return true;
 }
@@ -393,13 +385,15 @@ void paint(HDC dc){
  int y=68,c=width/2;
  box(g,0,0,width,1,0xff242934);
  box(g,22,17,8,8,live?mint:red,4);
- label(g,live?L"NEO   /   1080p":L"NEO   /   OFFLINE",38,21,13,live?mint:red,true);
- if(live)label(g,to_wstring(fps)+L" fps",154,21,13,dim,true);
+ bounds[19]={10,3,138,39};
+ label(g,active==Auto?L"Select card":names[active],38,21,14,hover==19?ink:live?mint:dim,true);
+ label(g,L"\ue70d",121,22,11,dim,false,true,true);
+ if(live)label(g,(width>960?L"1080p  /  ":L"")+to_wstring(fps)+L" fps",142,21,13,dim,true);
  wstring tip=GetTickCount64()<until?notice:L"";
  if(tip.empty()&&hover>0){
- const wchar_t* hints[]={L"",L"Open captures",L"Keyboard shortcuts",L"Minimize",L"Maximize / restore",L"Close",L"Mute monitor   ·   M",L"Monitor volume",L"Start / stop recording   ·   R",L"Save screenshot   ·   S",L"Hide controls   ·   C to return",L"Fullscreen   ·   F11",L"Reconnect Neo   ·   F5",L"Frame interpolation   ·   G",L"Rainbow + music   ·   K",L"Adjust preview   ·   V",L"Saturation",L"Contrast",L"Restore neutral color"};
+ const wchar_t* hints[]={L"",L"Open captures",L"Keyboard shortcuts",L"Minimize",L"Maximize / restore",L"Close",L"Mute monitor   ·   M",L"Monitor volume",L"Start / stop recording   ·   R",L"Save screenshot   ·   S",L"Hide controls   ·   C to return",L"Fullscreen   ·   F11",L"Reconnect card   ·   F5",L"Frame interpolation   ·   G",L"Rainbow + music   ·   K",L"Adjust preview   ·   V",L"Saturation",L"Contrast",L"Restore neutral color",L"Choose capture card   ·   D"};
  tip=hints[hover];}
- if(tip.empty()&&!live)tip=L"Close other capture apps, then press F5";
+ if(tip.empty()&&!live)tip=L"Choose a card (D) or retry (F5)";
  if(tip.empty()&&audioState<0)tip=L"Audio unavailable   ·   Press F5";
  label(g,tip,c,20,13,ink,true,true);
  label(g,live?(frameGen?to_wstring(genRate)+L" GEN FPS":L"LOW LATENCY"):L"RECONNECT",width-106,21,12,dim,true,true);
@@ -419,6 +413,10 @@ void paint(HDC dc){
  x=width-222;bounds[10]={x,y-22,x+140,y+22};box(g,x,y-22,140,44,hover==10?0xff2d3443:panel,13);
  label(g,L"\ue7f4",x+23,y,17,mint,false,true,true);label(g,L"Clean view",x+41,y,14,ink,true);
  icon(g,11,width-43,y,L"\ue740");
+ }
+ if(strip){
+  for(int id=6;id<=12;id++)OffsetRect(&bounds[id],0,y0);
+  OffsetRect(&bounds[19],0,y0);
  }
  Graphics screen(dc);screen.DrawImage(&bmp,0,y0);
  }
@@ -462,14 +460,34 @@ thread audio;
 void reconnect(){
  if(rec){toast(L"Stop recording first");return;}
  stop();quit=true;if(audio.joinable())audio.join();quit=false;audioState=0;
- audio=thread(monitor);live=false;received=0;shown=0;
- if(!capture()){stop();toast(L"Neo busy or disconnected   ·   F5 to retry");}
+ live=false;received=0;shown=0;peak=0;active=Auto;haveLast=false;duplicate=false;
+ ShowWindow(view,SW_HIDE);
+ {lock_guard<mutex> guard(fm);ready=false;}
+ for(const auto& d:devices()){
+  if(!selected.empty()&&selected!=d.id)continue;
+  if(capture(d)){active=d.model;if(!embedded)audio=thread(monitor,active);toast(d.name);return;}
+  stop();
+ }
+ toast(L"No signal   ·   D to choose card");
+}
+void chooseCard(){
+ if(rec){toast(L"Stop recording first");return;}
+ auto list=devices();HMENU menu=CreatePopupMenu();
+ AppendMenu(menu,MF_STRING|(selected.empty()?MF_CHECKED:0),1,L"Auto-detect");
+ for(int i=0;i<(int)list.size();i++)AppendMenu(menu,MF_STRING|(selected==list[i].id?MF_CHECKED:0),10+i,list[i].name.c_str());
+ AppendMenu(menu,MF_SEPARATOR,0,NULL);
+ AppendMenu(menu,MF_STRING,2,L"HD60 S driver setup…");
+ POINT p={20,height-102};ClientToScreen(win,&p);
+ int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_BOTTOMALIGN,p.x,p.y,0,win,NULL);DestroyMenu(menu);
+ if(!id)return;
+ if(id==2){ShellExecute(win,L"open",L"https://help.elgato.com/hc/en-us/articles/360027961152-Elgato-Hardware-Drivers",NULL,NULL,SW_SHOW);return;}
+ selected=id==1?wstring():list.at(id-10).id;reconnect();
 }
 void action(int id){
  switch(id){
  case 0:toast(L"Kira and Kai got big butts");break;
  case 1:ShellExecute(win,L"open",dir.c_str(),NULL,NULL,SW_SHOW);break;
- case 2:MessageBox(win,L"Share this window in your chat app, then press C to hide the controls.\n\nC     Clean view  /  return\nF11  Fullscreen  /  return\nEsc  Show controls\nM    Mute game playback\nR     Start or stop MP4 recording\nS     Save a PNG screenshot\nG     Frame Gen for repeated 30 fps frames on 60 Hz input\nK     Kira mode (rainbow and music)\nV     Saturation and contrast\nF5   Reconnect video and audio\n\nEffects apply to the preview only.\n\nDouble-click the picture for fullscreen.\nShift + drag to move clean view.\nMonitor volume does not change recorded audio.\n\nCaptures are saved in Videos \\ Trevor PS5.",title,MB_OK);break;
+ case 2:MessageBox(win,L"Share this window in your chat app, then press C to hide the controls.\n\nC     Clean view  /  return\nF11  Fullscreen  /  return\nEsc  Show controls\nM    Mute game playback\nR     Start or stop MP4 recording\nS     Save a PNG screenshot\nG     Frame Gen for repeated 30 fps frames on 60 Hz input\nK     Kira mode (rainbow and music)\nV     Saturation and contrast\nD     Choose capture card or HD60 S driver setup\nF5   Reconnect video and audio\n\nEffects apply to the preview only.\n\nDouble-click the picture for fullscreen.\nShift + drag to move clean view.\nMonitor volume does not change recorded audio.\n\nCaptures are saved in Videos \\ Trevor PS5.",title,MB_OK);break;
  case 3:ShowWindow(win,SW_MINIMIZE);break;
  case 4:ShowWindow(win,IsZoomed(win)?SW_RESTORE:SW_MAXIMIZE);break;
  case 5:PostMessage(win,WM_CLOSE,0,0);break;
@@ -485,13 +503,14 @@ void action(int id){
  break;
  case 15:adjust=!adjust;layout();break;
  case 18:saturation=contrastPct=100;break;
+ case 19:chooseCard();break;
  case 12:reconnect();break;
  }
  InvalidateRect(win,NULL,FALSE);
 }
 
 
-int hit(int x,int y){if(!mode)for(int i=0;i<19;i++)if(PtInRect(bounds+i,{x,y}))return i;return -1;}
+int hit(int x,int y){if(!mode)for(int i=0;i<20;i++)if(PtInRect(bounds+i,{x,y}))return i;return -1;}
 bool test=false;
 ULONGLONG tick,lastFrame,lastMove;
 int total=0,rateCount=0,highPeak=0;
@@ -521,13 +540,13 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  [[fallthrough]];
  case WM_MOUSEMOVE:
  lastMove=GetTickCount64();hover=hit(x,y);SetCursor(LoadCursor(NULL,hover>=0?IDC_HAND:IDC_ARROW));
- if(dragging){if(slider==7)volume=clamp((x-66)*100/128,0,100);else if(slider==16||slider==17){auto r=bounds[slider];if(r.right>r.left)(slider==16?saturation:contrastPct)=clamp(int((x-r.left)*200/(r.right-r.left)),0,200);InvalidateRect(win,NULL,FALSE);}}return 0;
+ if(dragging){if(slider==7){volume=clamp(((x-66)*100+64)/128,0,100);RECT bottom={0,height-104,width,height};InvalidateRect(win,&bottom,FALSE);}else if(slider==16||slider==17){auto r=bounds[slider];if(r.right>r.left)(slider==16?saturation:contrastPct)=clamp(int((x-r.left)*200/(r.right-r.left)),0,200);InvalidateRect(win,NULL,FALSE);}}return 0;
  case WM_LBUTTONUP:dragging=false;ReleaseCapture();return 0;
  case WM_CAPTURECHANGED:dragging=false;return 0;
  case WM_KEYDOWN:if(l&(1<<30))return 0;
- switch(w){case VK_ESCAPE:change(0);break;case 'G':action(13);break;case 'K':action(14);break;case 'V':action(15);break;case VK_F11:action(11);break;case 'C':action(10);break;case 'M':action(6);break;case 'R':action(8);break;case 'S':action(9);break;case VK_F5:action(12);break;case VK_F1:action(2);break;}return 0;
+ switch(w){case 'D':action(19);break;case VK_ESCAPE:change(0);break;case 'G':action(13);break;case 'K':action(14);break;case 'V':action(15);break;case VK_F11:action(11);break;case 'C':action(10);break;case 'M':action(6);break;case 'R':action(8);break;case 'S':action(9);break;case VK_F5:action(12);break;case VK_F1:action(2);break;}return 0;
  case WM_APP+1:{
- {lock_guard<mutex> guard(fm);current.swap(nextFrame);ready=false;}
+ {lock_guard<mutex> guard(fm);if(!ready)return 0;current.swap(nextFrame);ready=false;}
  lastFrame=GetTickCount64();live=true;
  if(test&&total>=2&&total<7){static int idx=0;int offset=(idx++/2)*8;
  for(int y=0;y<H;y++){BYTE* row=current.data()+y*W*2;for(int x=0;x<W;x++){row[x*2]=((x+offset)/60+y/60)%2?210:32;row[x*2+1]=128;}}}if(!IsIconic(h)&&render(current.data()))shown++;return 0;}
@@ -553,8 +572,10 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  return DefWindowProc(h,msg,w,l);
 }
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int){
+ if(wcsstr(args,L"--cards-test"))return cardTests();
  test=wcsstr(args,L"--verify")!=nullptr;
- HWND old=FindWindow(L"TrevorNeoMain",NULL);if(old){ShowWindow(old,SW_RESTORE);SetForegroundWindow(old);return 0;}
+ bool controls=wcsstr(args,L"--controls-test")!=nullptr;
+ HWND old=controls?NULL:FindWindow(L"TrevorNeoMain",NULL);if(old){ShowWindow(old,SW_RESTORE);SetForegroundWindow(old);return 0;}
  SetProcessDPIAware();CoInitializeEx(NULL,COINIT_MULTITHREADED);ULONG_PTR token;GdiplusStartupInput startup;GdiplusStartup(&token,&startup,NULL);
  wchar_t path[MAX_PATH];SHGetFolderPath(NULL,CSIDL_MYVIDEO|CSIDL_FLAG_CREATE,NULL,0,path);dir=wstring(path)+L"\\Trevor PS5";if(test){GetCurrentDirectory(MAX_PATH,path);dir=path;}CreateDirectory(dir.c_str(),NULL);
  WNDCLASS wc={};wc.style=CS_DBLCLKS;wc.hInstance=inst;wc.lpfnWndProc=proc;wc.lpszClassName=L"TrevorNeoMain";wc.hCursor=LoadCursor(NULL,IDC_ARROW);wc.hIcon=LoadIcon(inst,MAKEINTRESOURCE(1));RegisterClass(&wc);
@@ -562,7 +583,24 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int){
  int a=min(1320L,min(area.right-area.left-72,(area.bottom-area.top-230)*16/9)),b=a*9/16+168;
  win=CreateWindow(wc.lpszClassName,title,WS_POPUP|WS_THICKFRAME|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_CLIPCHILDREN,(area.right+area.left-a)/2,(area.top+area.bottom-b)/2,a,b,NULL,NULL,inst,NULL);
  view=CreateWindow(L"STATIC",NULL,WS_CHILD|WS_DISABLED|SS_BLACKRECT,0,0,320,180,win,NULL,inst,NULL);
- layout();ShowWindow(win,SW_SHOW);
+ layout();
+ if(controls){
+  for(int size:{820,1320,1920}){
+   SetWindowPos(win,NULL,0,0,size,size*9/16+168,SWP_NOACTIVATE);layout();
+   HDC dc=GetDC(win);paint(dc);ReleaseDC(win,dc);
+   int y=height-36;
+   if(hit(37,y)!=6||hit(194,y)!=7||hit(width/2,y)!=8||hit(width/2+89,y)!=9||
+      hit(width-150,y)!=10||hit(width-43,y)!=11||hit(width-32,height-83)!=12||hit(63,height-83)!=19)return 4;
+   SendMessage(win,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(66,y));if(volume!=0)return 5;
+   SendMessage(win,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(130,y));if(volume!=50)return 6;
+   SendMessage(win,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(194,y));if(volume!=100)return 7;
+   SendMessage(win,WM_LBUTTONUP,0,MAKELPARAM(194,y));
+   SendMessage(win,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(37,y));if(volume!=0)return 8;
+   SendMessage(win,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(37,y));if(volume!=100)return 9;
+  }
+  return 0;
+ }
+ ShowWindow(win,SW_SHOW);
  if(!gpu()){if(test){FILE* f=_wfopen(L"verify.txt",L"a");fprintf(f,"shader failed");fclose(f);return 1;}MessageBox(win,L"Direct3D initialization failed.",title,MB_OK);return 1;}
  reconnect();tick=GetTickCount64();SetTimer(win,1,100,NULL);
  MSG msg;while(GetMessage(&msg,NULL,0,0)>0){TranslateMessage(&msg);DispatchMessage(&msg);}
