@@ -131,23 +131,67 @@ ID3D11Texture2D* tex;ID3D11RenderTargetView* target;
 ID3D11ShaderResourceView* srv;ID3D11VertexShader* vs;ID3D11PixelShader* ps;
 int vw,vh;
 int saturation=100,contrastPct=100,slider=-1,generated=0,genRate=0;
-bool frameGen=false,kira=false,adjust=false,haveLast=false,duplicate=false;
+int frameGen=0;
+bool kira=false,adjust=false,haveLast=false,duplicate=false;
 ULONGLONG musicStart;
 int topSize(){return adjust?128:64;}
 ID3D11Texture2D* oldTex;ID3D11RenderTargetView* motionTarget;
 ID3D11ShaderResourceView *oldSRV,*motionSRV;
 ID3D11PixelShader* motionPS;ID3D11Buffer* settings;
 vector<BYTE> lastLuma(1920*1080/64);
+// Compare sparse luma samples across the frame. One coherent pan estimate
+// avoids independent search results on repetitive scenery.
+bool benchmark=false;
+int panX=0,panY=0;
+int cameraMotion(const BYTE* src,bool search){
+ static int position[320]={};static BYTE prior[320]={};
+ if(!position[0])for(int i=0;i<320;i++){
+  int x=48+(i%20)*90+(i*37%64),y=48+(i/20)*61+(i*29%48);
+  position[i]=2*(y*W+x);
+ }
+ auto error=[&](int x,int y,int bound){
+  int cost=abs(x)+abs(y),off=4*(x+y*W);
+  for(int i=0;i<320;i++){
+   cost+=min(64,abs(int(src[position[i]+off])-prior[i]));
+   if(cost>=bound)break;
+  }
+  return cost;
+ };
+ int best=error(0,0,100000);panX=panY=0;
+ if(search&&best>320){
+  int initial=best;
+  for(int y=-16;y<=16;y++)for(int x=-20;x<=20;x++){
+   int e=error(x,y,best);
+   if(e<best){best=e;panX=x;panY=y;}
+  }
+  if(best*10>initial*9){panX=panY=0;best=initial;}
+ }
+ for(int i=0;i<320;i++)prior[i]=src[position[i]];
+ return best;
+}
 bool interpolate(BYTE* src){
+ static int pairs=0;static bool lastChange=false;
+ static LARGE_INTEGER last={},frequency={};
  if(!frameGen){haveLast=false;return false;}
+ if(!frequency.QuadPart)QueryPerformanceFrequency(&frequency);
+ LARGE_INTEGER now;QueryPerformanceCounter(&now);
+ if(!benchmark&&(now.QuadPart-last.QuadPart)*1000>frequency.QuadPart*45)haveLast=false;
+ last=now;
+ if(!haveLast){duplicate=false;lastChange=false;pairs=0;}
  int changed=0,k=0;
  for(int y=3;y<H;y+=8)for(int x=3;x<W;x+=8){
- BYTE v=src[(y*W+x)*2];
- changed+=abs(v-lastLuma[k])>3;lastLuma[k++]=v;
+  BYTE v=src[(y*W+x)*2];
+  changed+=abs(v-lastLuma[k])>3;lastLuma[k++]=v;
  }
- bool same=haveLast&&changed<24;
- bool mid=haveLast&&duplicate&&!same&&changed<27500;
- duplicate=same;haveLast=true;return mid;
+ bool same=haveLast&&changed<32;
+ if(!same&&haveLast){
+  if(duplicate)pairs=min(3,pairs+1);
+  else if(lastChange)pairs=0;
+ }
+ bool mid=haveLast&&duplicate&&!same&&pairs>=2;
+ int residual=cameraMotion(src,mid&&(frameGen==1||changed>18000));
+ if(mid&&changed>18000&&residual>320*23){mid=false;pairs=0;}
+ lastChange=haveLast&&!same;duplicate=same;haveLast=true;return mid;
 }
 #define CHECK(a) if(FAILED(a))return false
 bool gpu(){
@@ -162,21 +206,15 @@ bool gpu(){
  t.Width=120;t.Height=68;t.Usage=D3D11_USAGE_DEFAULT;t.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;t.CPUAccessFlags=0;t.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
  ID3D11Texture2D* field;CHECK(dev->CreateTexture2D(&t,NULL,&field));
  CHECK(dev->CreateRenderTargetView(field,NULL,&motionTarget));CHECK(dev->CreateShaderResourceView(field,NULL,&motionSRV));drop(field);
- D3D11_BUFFER_DESC bd={};bd.ByteWidth=16;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+ D3D11_BUFFER_DESC bd={};bd.ByteWidth=32;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
  CHECK(dev->CreateBuffer(&bd,NULL,&settings));
  const char* code=R"(
  struct V{float4 pos:SV_POSITION;float2 uv:TEXCOORD;};
  V vert(uint i:SV_VertexID){V o;o.uv=float2((i<<1)&2,i&2);o.pos=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);return o;}
  Texture2D src:register(t0);
- float3 pixel(int2 p){
- p=clamp(p,int2(0,0),int2(1919,1079));
- float4 a=src.Load(int3(p.x/2,p.y,0))*255;
- float y=(((p.x&1)==0?a.r:a.b)-16)/219;
- float u=(a.g-128)/224,v=(a.a-128)/224;
- return float3(y+1.5748*v,y-0.187324*u-0.468124*v,y+1.8556*u);}
  Texture2D prev:register(t1);
 Texture2D flow:register(t2);
-cbuffer Params:register(b0){float sat,contrast,generate,party;};
+cbuffer Params:register(b0){float sat,contrast,generate,party;float2 camera;float2 pad;};
 float luma(Texture2D img,int2 p){
  p=clamp(p,int2(0,0),int2(1919,1079));
  float4 a=img.Load(int3(p.x/2,p.y,0));return (p.x&1)?a.b:a.r;
@@ -186,12 +224,13 @@ float cost(int2 c,int2 d){
  [unroll]for(int i=0;i<16;++i){
  int2 p=c+int2(i%4,i/4)*4-6;
  err+=abs(luma(prev,p-d)-luma(src,p+d));}
- return err+dot(float2(d),float2(d))*0.00031;
+ return err+dot(float2(d)-camera,float2(d)-camera)*.00018;
 }
 float4 motion(V i):SV_TARGET{
  int2 c=int2(i.pos.xy)*16+8;
- int2 best=0;float baseline=cost(c,0),score=baseline;
- if(baseline>.035){
+ int2 best=int2(camera);float baseline=cost(c,0),score=cost(c,best);
+ if(baseline<score){score=baseline;best=0;}
+ if(score>.05){
  [loop]for(int stepSize=4;stepSize>=1;stepSize/=2){
  int2 origin=best;
  [loop]for(int y=-2;y<=2;y++)[loop]for(int x=-2;x<=2;x++){
@@ -201,23 +240,43 @@ float4 motion(V i):SV_TARGET{
  }
  return float4(best,score,baseline);
 }
-float3 priorPixel(int2 p){
+float3 sampleColor(Texture2D img,int2 p){
  p=clamp(p,int2(0,0),int2(1919,1079));
- float4 a=prev.Load(int3(p.x/2,p.y,0))*255;
+ float4 a=img.Load(int3(p.x/2,p.y,0))*255;
  float y=(((p.x&1)==0?a.r:a.b)-16)/219;
  float u=(a.g-128)/224,v=(a.a-128)/224;
  return float3(y+1.5748*v,y-0.187324*u-0.468124*v,y+1.8556*u);
 }
+float3 filtered(Texture2D img,int2 a,float2 b){
+ return lerp(lerp(sampleColor(img,a),sampleColor(img,a+int2(1,0)),b.x),
+             lerp(sampleColor(img,a+int2(0,1)),sampleColor(img,a+1),b.x),b.y);
+}
 float4 frag(V i):SV_TARGET{
  float2 p=i.uv*float2(1920,1080)-0.5;int2 a=int2(floor(p));float2 b=frac(p);
- float3 col=lerp(lerp(pixel(a),pixel(a+int2(1,0)),b.x),lerp(pixel(a+int2(0,1)),pixel(a+1),b.x),b.y);
+ float3 col=filtered(src,a,b);
  [branch]if(generate>0.5){
- int2 k=int2(p+0.5);
- float4 f=flow.Load(int3(k/16,0));
- int2 d=int2(round(f.xy));float3 before=priorPixel(k-d),after=pixel(k+d);
- float mismatch=abs(dot(before-after,float3(.2126,.7152,.0722)));
- float trust=(1-smoothstep(.7,2.0,f.z))*(1-smoothstep(.18,.55,mismatch));
- col=lerp(col,(before+after)*.5,trust);
+  float3 last=filtered(prev,a,b);
+  float3 blend=(last+col)*.5;
+  [branch]if(generate>1.5)col=blend;
+  else{
+   // Bilateral overlap: join estimates from four nearby tile centers
+   // using spatial weight, matching quality and local color agreement.
+   float2 grid=(p+.5)/16-.5;
+   int2 tile=int2(floor(grid));float2 t=smoothstep(0,1,frac(grid));
+   float3 sum=0;float weights=0;
+   [unroll]for(int j=0;j<4;j++){
+    int2 off=int2(j&1,j>>1);
+    float4 f=flow.Load(int3(clamp(tile+off,int2(0,0),int2(119,67)),0));
+    int2 d=int2(round(f.xy));
+    float3 before=filtered(prev,a-d,b),after=filtered(src,a+d,b);
+    float mismatch=dot(abs(before-after),float3(.25,.55,.2));
+    float2 w=lerp(1-t,t,float2(off));
+    float trust=1/(1+f.z*f.z*1.6+mismatch*mismatch*100);
+    float weight=w.x*w.y*trust;
+    sum+=weight*(before+after)*.5;weights+=weight;
+   }
+   col=lerp(blend,sum/max(weights,.00001),smoothstep(.025,.26,weights));
+  }
  }
  float grey=dot(col,float3(.2126,.7152,.0722));col=(lerp(grey.xxx,col,sat)-.5)*contrast+.5;
  if(party>=0){
@@ -238,6 +297,7 @@ float4 frag(V i):SV_TARGET{
  CHECK(D3DCompile(code,strlen(code),NULL,NULL,NULL,"motion","ps_5_0",0,0,&blob,NULL));CHECK(dev->CreatePixelShader(blob->GetBufferPointer(),blob->GetBufferSize(),NULL,&motionPS));drop(blob);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs,NULL,0);ctx->PSSetShader(ps,NULL,0);return true;
 }
+#include "MotionTest.h"
 bool render(BYTE* src){
  RECT r;GetClientRect(view,&r);
  if(!r.right||!r.bottom)return false;
@@ -253,18 +313,19 @@ bool render(BYTE* src){
  ctx->Unmap(tex,0);
  ID3D11ShaderResourceView* inputs[]={srv,oldSRV,NULL};
  ctx->PSSetShaderResources(0,3,inputs);
- if(mid){
+ float params[]={saturation*.01f,contrastPct*.01f,mid?float(frameGen):0.f,kira?float((GetTickCount64()-musicStart)%120000)/1000.f:-1.f,float(panX),float(panY),0,0};
+ ctx->UpdateSubresource(settings,0,NULL,params,0,0);ctx->PSSetConstantBuffers(0,1,&settings);
+ if(mid&&frameGen==1){
  D3D11_VIEWPORT small={0,0,120,68,0,1};ctx->RSSetViewports(1,&small);
  ctx->OMSetRenderTargets(1,&motionTarget,NULL);ctx->PSSetShader(motionPS,NULL,0);ctx->Draw(3,0);
- generated++;
  }
- float params[]={saturation*.01f,contrastPct*.01f,mid?1.f:0.f,kira?float((GetTickCount64()-musicStart)%120000)/1000.f:-1.f};
- ctx->UpdateSubresource(settings,0,NULL,params,0,0);ctx->PSSetConstantBuffers(0,1,&settings);
+ if(mid)generated++;
  D3D11_VIEWPORT full={0,0,(float)vw,(float)vh,0,1};ctx->RSSetViewports(1,&full);
  ctx->OMSetRenderTargets(1,&target,NULL);ctx->PSSetShaderResources(2,1,&motionSRV);
  ctx->PSSetShader(ps,NULL,0);ctx->Draw(3,0);
+ if(sampleOutput&&!readBack())return false;
  std::swap(tex,oldTex);std::swap(srv,oldSRV);
- return SUCCEEDED(chain->Present(0,0));
+ return SUCCEEDED(chain->Present(frameGen?1:0,0));
 }
 mutex fm;vector<BYTE> nextFrame(N),current(N);bool ready=false;
 atomic<int> received(0);int shown=0;
@@ -361,7 +422,7 @@ void paint(HDC dc){
  bounds[id]={x,13,x+w,51};box(g,x,13,w,38,on?color:hover==id?0xff313749:panel,12);
  label(g,s,x+w/2,32,14,on?bg:ink,true,true);
  };
- chip(13,base,130,frameGen?L"Frame Gen  ON":L"Frame Gen  OFF",frameGen,mint);
+ chip(13,base,130,frameGen==1?L"Gen · Motion":frameGen==2?L"Gen · Blend":L"Frame Gen  OFF",frameGen,mint);
  chip(14,base+138,106,L"Kira mode",kira,0xffff92e1);
  chip(15,base+252,86,L"Color",adjust,0xffb8a2ff);
  if(adjust){
@@ -391,7 +452,7 @@ void paint(HDC dc){
  if(live)label(g,(width>960?L"1080p  /  ":L"")+to_wstring(fps)+L" fps",142,21,13,dim,true);
  wstring tip=GetTickCount64()<until?notice:L"";
  if(tip.empty()&&hover>0){
- const wchar_t* hints[]={L"",L"Open captures",L"Keyboard shortcuts",L"Minimize",L"Maximize / restore",L"Close",L"Mute monitor   ·   M",L"Monitor volume",L"Start / stop recording   ·   R",L"Save screenshot   ·   S",L"Hide controls   ·   C to return",L"Fullscreen   ·   F11",L"Reconnect card   ·   F5",L"Frame interpolation   ·   G",L"Rainbow + music   ·   K",L"Adjust preview   ·   V",L"Saturation",L"Contrast",L"Restore neutral color",L"Choose capture card   ·   D"};
+ const wchar_t* hints[]={L"",L"Open captures",L"Keyboard shortcuts",L"Minimize",L"Maximize / restore",L"Close",L"Mute monitor   ·   M",L"Monitor volume",L"Start / stop recording   ·   R",L"Save screenshot   ·   S",L"Hide controls   ·   C to return",L"Fullscreen   ·   F11",L"Reconnect card   ·   F5",L"G   ·   Motion / Blend / Off",L"Rainbow + music   ·   K",L"Adjust preview   ·   V",L"Saturation",L"Contrast",L"Restore neutral color",L"Choose capture card   ·   D"};
  tip=hints[hover];}
  if(tip.empty()&&!live)tip=L"Choose a card (D) or retry (F5)";
  if(tip.empty()&&audioState<0)tip=L"Audio unavailable   ·   Press F5";
@@ -487,7 +548,7 @@ void action(int id){
  switch(id){
  case 0:toast(L"Kira and Kai got big butts");break;
  case 1:ShellExecute(win,L"open",dir.c_str(),NULL,NULL,SW_SHOW);break;
- case 2:MessageBox(win,L"Share this window in your chat app, then press C to hide the controls.\n\nC     Clean view  /  return\nF11  Fullscreen  /  return\nEsc  Show controls\nM    Mute game playback\nR     Start or stop MP4 recording\nS     Save a PNG screenshot\nG     Frame Gen for repeated 30 fps frames on 60 Hz input\nK     Kira mode (rainbow and music)\nV     Saturation and contrast\nD     Choose capture card or HD60 S driver setup\nF5   Reconnect video and audio\n\nEffects apply to the preview only.\n\nDouble-click the picture for fullscreen.\nShift + drag to move clean view.\nMonitor volume does not change recorded audio.\n\nCaptures are saved in Videos \\ Trevor PS5.",title,MB_OK);break;
+ case 2:MessageBox(win,L"Share this window in your chat app, then press C to hide the controls.\n\nC     Clean view  /  return\nF11  Fullscreen  /  return\nEsc  Show controls\nM    Mute game playback\nR     Start or stop MP4 recording\nS     Save a PNG screenshot\nG     Frame Gen cycles Motion, Blend, Off (30 fps on 60 Hz)\n       Motion estimates movement. Blend softens fast pans.\nK     Kira mode (rainbow and music)\nV     Saturation and contrast\nD     Choose capture card or HD60 S driver setup\nF5   Reconnect video and audio\n\nEffects apply to the preview only.\n\nDouble-click the picture for fullscreen.\nShift + drag to move clean view.\nMonitor volume does not change recorded audio.\n\nCaptures are saved in Videos \\ Trevor PS5.",title,MB_OK);break;
  case 3:ShowWindow(win,SW_MINIMIZE);break;
  case 4:ShowWindow(win,IsZoomed(win)?SW_RESTORE:SW_MAXIMIZE);break;
  case 5:PostMessage(win,WM_CLOSE,0,0);break;
@@ -496,7 +557,7 @@ void action(int id){
  case 9:screenshot();break;
  case 10:change(1);break;
  case 11:change(2);break;
- case 13:frameGen=!frameGen;haveLast=false;duplicate=false;genRate=generated=0;toast(frameGen?L"30 → 60 preview  ·  Adds latency":L"Native preview");break;
+ case 13:frameGen=(frameGen+1)%3;haveLast=false;duplicate=false;genRate=generated=0;toast(frameGen==1?L"Motion   ·   VSync":frameGen==2?L"Blend   ·   VSync":L"Native preview");break;
  case 14:
  if(kira){PlaySoundW(NULL,NULL,0);kira=false;}
  else{musicStart=GetTickCount64();kira=PlaySoundW(MAKEINTRESOURCEW(101),GetModuleHandle(NULL),SND_RESOURCE|SND_ASYNC|SND_LOOP|SND_NODEFAULT);if(!kira)toast(L"Music playback unavailable");}
@@ -511,7 +572,7 @@ void action(int id){
 
 
 int hit(int x,int y){if(!mode)for(int i=0;i<20;i++)if(PtInRect(bounds+i,{x,y}))return i;return -1;}
-bool test=false;
+bool test=false,frameCheck=false;
 ULONGLONG tick,lastFrame,lastMove;
 int total=0,rateCount=0,highPeak=0;
 LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
@@ -548,20 +609,30 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  case WM_APP+1:{
  {lock_guard<mutex> guard(fm);if(!ready)return 0;current.swap(nextFrame);ready=false;}
  lastFrame=GetTickCount64();live=true;
- if(test&&total>=2&&total<7){static int idx=0;int offset=(idx++/2)*8;
- for(int y=0;y<H;y++){BYTE* row=current.data()+y*W*2;for(int x=0;x<W;x++){row[x*2]=((x+offset)/60+y/60)%2?210:32;row[x*2+1]=128;}}}if(!IsIconic(h)&&render(current.data()))shown++;return 0;}
+ if(test&&total>=2&&total<(frameCheck?14:7)){static int idx=0;int offset=(idx++/2)*8;
+ for(int y=0;y<H;y++){BYTE* row=current.data()+y*W*2;for(int x=0;x<W;x++){row[x*2]=((x+offset)/60+y/60)%2?210:32;row[x*2+1]=128;}}}if(IsIconic(h))haveLast=false;else if(render(current.data()))shown++;return 0;}
  case WM_APP+2:toast(w?(l?L"Clip saved":L"Clip saved without audio"):L"Recording failed   ·   Check Videos");return 0;
  case WM_APP+3:toast(w?L"Screenshot saved":L"Screenshot failed");return 0;
  case WM_TIMER:{
- auto now=GetTickCount64();int pk=peak.exchange(0);highPeak=max(pk,highPeak);
+ static ULONGLONG lastTimer=0;
+ auto now=GetTickCount64();if(now-lastTimer<70)return 0;lastTimer=now;
+ int pk=peak.exchange(0);highPeak=max(pk,highPeak);
  meter=max(meter-2,(int)(14*sqrt(pk/32768.0)));
  if(now-lastFrame>1200&&live){live=false;if(rec==1)record();if(mode)change(0);ShowWindow(view,SW_HIDE);}
  if(live&&!IsWindowVisible(view))ShowWindow(view,SW_SHOWNA);
  if(now-tick>=1000){
  fps=(int)round(shown*1000.0/(now-tick));inputFps=(int)round(received.exchange(0)*1000.0/(now-tick));genRate=(int)round(generated*1000.0/(now-tick));generated=0;tick=now;shown=0;
  if(test){
- FILE* f=_wfopen(L"verify.txt",L"a");if(f){fprintf(f,"in=%d presented=%d audio=%d hz=%d peak=%d rec=%d audioBuffers=%d generated=%d kira=%d\n",inputFps,fps,audioState.load(),rate,highPeak,rec.load(),played.load(),genRate,int(kira));fclose(f);}
- total++;if(total==1){action(13);action(14);action(15);saturation=135;contrastPct=112;}if(total==7){action(18);action(15);action(14);}if(total==8)change(1);if(total==10)change(0);if(total==11)PostMessage(h,WM_CLOSE,0,0);
+ FILE* f=_wfopen(L"verify.txt",L"a");if(f){fprintf(f,"in=%d presented=%d audio=%d hz=%d peak=%d rec=%d audioBuffers=%d generated=%d kira=%d genMode=%d size=%dx%d\n",inputFps,fps,audioState.load(),rate,highPeak,rec.load(),played.load(),genRate,int(kira),frameGen,vw,vh);fclose(f);}
+ total++;
+ if(frameCheck){
+  if(total==1)action(13);
+  if(total==5)change(2);
+  if(total==9)action(13);
+  if(total==12)change(0);
+  if(total==15)PostMessage(h,WM_CLOSE,0,0);
+ }else{
+ if(total==1){action(13);action(14);action(15);saturation=135;contrastPct=112;}if(total==7){action(18);action(15);action(14);}if(total==8)change(1);if(total==10)change(0);if(total==11)PostMessage(h,WM_CLOSE,0,0);}
  }}
  if(mode&&now-lastMove>1700&&GetForegroundWindow()==win){POINT pt;GetCursorPos(&pt);if(WindowFromPoint(pt)==win||WindowFromPoint(pt)==view)SetCursor(NULL);}
  if(!mode&&!IsIconic(h)){RECT a={0,0,width,topSize()},b={0,height-104,width,height};InvalidateRect(h,&a,FALSE);InvalidateRect(h,&b,FALSE);}
@@ -574,8 +645,10 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int){
  if(wcsstr(args,L"--cards-test"))return cardTests();
  test=wcsstr(args,L"--verify")!=nullptr;
+ frameCheck=wcsstr(args,L"--verify-frames")!=nullptr;if(frameCheck)volume=0;
  bool controls=wcsstr(args,L"--controls-test")!=nullptr;
- HWND old=controls?NULL:FindWindow(L"TrevorNeoMain",NULL);if(old){ShowWindow(old,SW_RESTORE);SetForegroundWindow(old);return 0;}
+ bool measure=wcsstr(args,L"--motion-test")!=nullptr;
+ HWND old=(measure||controls)?NULL:FindWindow(L"TrevorNeoMain",NULL);if(old){ShowWindow(old,SW_RESTORE);SetForegroundWindow(old);return 0;}
  SetProcessDPIAware();CoInitializeEx(NULL,COINIT_MULTITHREADED);ULONG_PTR token;GdiplusStartupInput startup;GdiplusStartup(&token,&startup,NULL);
  wchar_t path[MAX_PATH];SHGetFolderPath(NULL,CSIDL_MYVIDEO|CSIDL_FLAG_CREATE,NULL,0,path);dir=wstring(path)+L"\\Trevor PS5";if(test){GetCurrentDirectory(MAX_PATH,path);dir=path;}CreateDirectory(dir.c_str(),NULL);
  WNDCLASS wc={};wc.style=CS_DBLCLKS;wc.hInstance=inst;wc.lpfnWndProc=proc;wc.lpszClassName=L"TrevorNeoMain";wc.hCursor=LoadCursor(NULL,IDC_ARROW);wc.hIcon=LoadIcon(inst,MAKEINTRESOURCE(1));RegisterClass(&wc);
@@ -600,10 +673,27 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int){
   }
   return 0;
  }
+ if(measure){benchmark=true;if(!gpu())return 14;return motionTest(wcsstr(args,L"blend")?2:1);}
  ShowWindow(win,SW_SHOW);
  if(!gpu()){if(test){FILE* f=_wfopen(L"verify.txt",L"a");fprintf(f,"shader failed");fclose(f);return 1;}MessageBox(win,L"Direct3D initialization failed.",title,MB_OK);return 1;}
  reconnect();tick=GetTickCount64();SetTimer(win,1,100,NULL);
- MSG msg;while(GetMessage(&msg,NULL,0,0)>0){TranslateMessage(&msg);DispatchMessage(&msg);}
+ // VSync can leave a new frame posted after every Present. Windows normally
+ // prioritizes posted messages over input, paint and timer messages.
+ MSG msg;ULONGLONG serviced=0;
+ while(GetMessage(&msg,NULL,0,0)>0){
+  TranslateMessage(&msg);DispatchMessage(&msg);
+  if(msg.message!=WM_APP+1||!frameGen)continue;
+  MSG input;
+  for(int n=0;n<16&&PeekMessage(&input,NULL,0,0,PM_REMOVE|PM_QS_INPUT);n++){
+   if(input.message==WM_QUIT){PostQuitMessage((int)input.wParam);break;}
+   TranslateMessage(&input);DispatchMessage(&input);
+  }
+  auto now=GetTickCount64();
+  if(now-serviced>=100){
+   serviced=now;SendMessage(win,WM_TIMER,1,0);
+   if(!mode)UpdateWindow(win);
+  }
+ }
  quit=true;stop();if(audio.joinable())audio.join();if(writer.joinable())writer.join();if(snap.joinable())snap.join();
  PlaySoundW(NULL,NULL,0);drop(oldTex);drop(oldSRV);drop(motionTarget);drop(motionSRV);drop(motionPS);drop(settings);drop(target);drop(chain);drop(srv);drop(tex);drop(vs);drop(ps);drop(ctx);drop(dev);GdiplusShutdown(token);CoUninitialize();return 0;
 }

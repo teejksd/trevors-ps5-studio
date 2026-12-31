@@ -21,11 +21,21 @@ The app requests 1080p video in YUY2, NV12 or UYVY, preferring 60 Hz and falling
 | C / F11 / Esc | Clean view / fullscreen / restore |
 | D / F5 | Choose card / reconnect |
 | M | Mute game monitoring |
-| G | Interpolate repeated 30 fps frames on a 60 Hz feed. May add delay or visual artifacts |
+| G | Cycle Frame Gen through Motion, Blend and Off |
 | K | Kira mode with animated rainbow edges and music |
 | V | Adjust saturation and contrast |
 | R / S | Record / screenshot |
 | F1 | Help |
+
+### Frame generation
+
+Use a 60 Hz capture feed with a game delivering repeated 30 fps frames. Click Frame Gen or press **G** to cycle modes. Both modes sync presentation to the display and skip interpolation on irregular frame sequences and detected hard cuts. The GEN FPS counter counts only intermediate frames. It can read zero on native 60 fps video or a still image.
+
+- **Motion** estimates camera movement and combines overlapping local estimates. Try this first for pans. Fast objects and HUD edges can still distort.
+- **Blend** mixes successive frames without moving blocks. Fast motion can leave double edges.
+- **Off** is the default and preserves the low-latency presentation path.
+
+Both modes use custom Direct3D 11 shaders. No DLSS or FSR integration is required. They affect preview and window sharing only, and can add latency.
 
 Preview effects do not alter saved clips. For the lowest delay leave Frame Gen off.
 
